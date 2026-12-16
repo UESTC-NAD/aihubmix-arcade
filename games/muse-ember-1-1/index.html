@@ -1,0 +1,957 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Cream Orbit — Geometric Dodge</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: #f0e6d3;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    -webkit-user-select: none; user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  canvas { display: block; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(function () {
+  "use strict";
+
+  /* ================= Seeded RNG (gameplay stream, fixed seed) ================= */
+  function makeRng(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a = (a + 0x6D2B79F5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  var rng = makeRng(20261216);              // gameplay randomness
+  var fxRng = makeRng((20261216 ^ 0x85ebca6b) >>> 0); // visual-only stream (never affects gameplay)
+  function rand(lo, hi) { return lo + rng() * (hi - lo); }
+  function fxRand(lo, hi) { return lo + fxRng() * (hi - lo); }
+
+  var W = 414, H = 736;             // logical playfield (9:16), fixed for all screens
+  var DT = 1 / 60;
+  var PLAYER_R = 15, PLAYER_HIT = 12; // hitbox = 80% of drawn radius
+  var ACC = 2600, DAMP = 5.5, MAXSPEED = 335;
+  var ENERGY_HIT = 11;
+
+  var DARK = "#2e3042";
+  var COLORS = ["#ff8f6b", "#ffb15e", "#f27aa5", "#ff9e7d", "#e0704a"];
+
+  var canvas = document.getElementById("game");
+  var ctx = canvas.getContext("2d");
+
+  var vw = 0, vh = 0, dpr = 1, scale = 1, ox = 0, oy = 0;
+  function resize() {
+    vw = window.innerWidth; vh = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 3);
+    scale = Math.min(vw / W, vh / H);
+    ox = (vw - W * scale) / 2;
+    oy = (vh - H * scale) / 2;
+    canvas.width = Math.round(vw * dpr);
+    canvas.height = Math.round(vh * dpr);
+    canvas.style.width = vw + "px";
+    canvas.style.height = vh + "px";
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  var human = /[?&]play\b/.test(window.location.search);
+  var isTouchDevice = ("ontouchstart" in window);
+
+  /* ================= State ================= */
+  var status = "title"; // title | playing | over
+  var titleT = 0;
+  var t = 0;                 // seconds survived (playing only)
+  var wave = 1;
+  var energyCount = 0;
+  var overT = 0;
+  var finalTime = 0, finalEnergy = 0, finalWave = 1, finalScore = 0;
+  var bannerT = 0, bannerWave = 1;
+
+  var player = { x: W / 2, y: 500, vx: 0, vy: 0, faceA: -Math.PI / 2, collectPulse: 0 };
+  var obstacles = [];
+  var energies = [];
+  var particles = [];
+  var floaters = [];
+  var spawnTimer = 1.2;
+  var energyTimer = 0.4;
+  var nextEnergyId = 1;
+  var prevAiInput = { x: 0, y: 0 };
+
+  var keys = {};
+  var pointer = { down: false, x: 0, y: 0 };
+
+  function scoreNow() { return Math.floor(t * 10) + energyCount * 100; }
+
+  function updateHook() {
+    if (status === "over") {
+      window.GAME_STATE = { status: status, time: finalTime, energy: finalEnergy, score: finalScore, wave: finalWave };
+    } else {
+      window.GAME_STATE = { status: status, time: t, energy: energyCount, score: scoreNow(), wave: wave };
+    }
+  }
+  updateHook();
+
+  /* ================= Input (human) ================= */
+  window.addEventListener("keydown", function (e) {
+    var k = (e.key || "").toLowerCase();
+    if (k === "arrowup" || k === "arrowdown" || k === "arrowleft" || k === "arrowright" || k === " ") e.preventDefault();
+    keys[k] = true;
+  }, { passive: false });
+  window.addEventListener("keyup", function (e) { keys[(e.key || "").toLowerCase()] = false; });
+  window.addEventListener("blur", function () { keys = {}; pointer.down = false; });
+
+  function toLogical(cx, cy) { return { x: (cx - ox) / scale, y: (cy - oy) / scale }; }
+  canvas.addEventListener("pointerdown", function (e) {
+    var p = toLogical(e.clientX, e.clientY);
+    pointer.down = true; pointer.x = p.x; pointer.y = p.y;
+    if (canvas.setPointerCapture && e.pointerId !== undefined) { try { canvas.setPointerCapture(e.pointerId); } catch (err) {} }
+  }, { passive: true });
+  canvas.addEventListener("pointermove", function (e) {
+    if (!pointer.down) return;
+    var p = toLogical(e.clientX, e.clientY);
+    pointer.x = p.x; pointer.y = p.y;
+  }, { passive: true });
+  function pointerEnd() { pointer.down = false; }
+  canvas.addEventListener("pointerup", pointerEnd, { passive: true });
+  canvas.addEventListener("pointercancel", pointerEnd, { passive: true });
+
+  function humanInput() {
+    var x = 0, y = 0;
+    if (keys["arrowleft"] || keys["a"]) x -= 1;
+    if (keys["arrowright"] || keys["d"]) x += 1;
+    if (keys["arrowup"] || keys["w"]) y -= 1;
+    if (keys["arrowdown"] || keys["s"]) y += 1;
+    if (x !== 0 || y !== 0) {
+      var m = Math.hypot(x, y);
+      return { x: x / m, y: y / m };
+    }
+    if (pointer.down) {
+      var dx = pointer.x - player.x, dy = pointer.y - player.y;
+      var d = Math.hypot(dx, dy);
+      if (d > 4) {
+        var mag = Math.min(1, d / 70);
+        return { x: dx / d * mag, y: dy / d * mag };
+      }
+      return { x: 0, y: 0 };
+    }
+    return { x: 0, y: 0 };
+  }
+
+  /* ================= Helpers ================= */
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  function angleDiff(a, b) {
+    var d = a - b;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    return d;
+  }
+  function distPointSeg(px, py, ax, ay, bx, by) {
+    var abx = bx - ax, aby = by - ay;
+    var len2 = abx * abx + aby * aby;
+    var tt = len2 > 0 ? ((px - ax) * abx + (py - ay) * aby) / len2 : 0;
+    tt = clamp(tt, 0, 1);
+    var cx = ax + abx * tt, cy = ay + aby * tt;
+    return Math.hypot(px - cx, py - cy);
+  }
+
+  /* ================= Spawning ================= */
+  function unlockedTypes() {
+    var list = [{ type: 0, w: 5 }];
+    if (wave >= 2) list.push({ type: 1, w: 3 });
+    if (wave >= 3) list.push({ type: 2, w: 3 });
+    if (wave >= 4) list.push({ type: 3, w: 2 });
+    if (wave >= 5) list.push({ type: 4, w: 2 });
+    return list;
+  }
+  function pickType() {
+    var list = unlockedTypes(), total = 0, i;
+    for (i = 0; i < list.length; i++) total += list[i].w;
+    var r = rng() * total;
+    for (i = 0; i < list.length; i++) { r -= list[i].w; if (r <= 0) return list[i].type; }
+    return 0;
+  }
+
+  function spawnObstacle() {
+    var type = pickType();
+    var speedFactor = 1 + (wave - 1) * 0.2;
+    var sizeFactor = Math.min(1.6, 1 + (wave - 1) * 0.09);
+    var x = 0, y = 0, ang = 0, ok = false, attempt;
+    for (attempt = 0; attempt < 6 && !ok; attempt++) {
+      var edge = Math.floor(rng() * 4); // 0 top 1 bottom 2 left 3 right
+      var tx, ty;
+      if (edge === 0) { x = rand(30, W - 30); y = -45; tx = x + rand(-130, 130); ty = H + 60; }
+      else if (edge === 1) { x = rand(30, W - 30); y = H + 45; tx = x + rand(-130, 130); ty = -60; }
+      else if (edge === 2) { x = -45; y = rand(30, H - 30); tx = W + 60; ty = y + rand(-130, 130); }
+      else { x = W + 45; y = rand(30, H - 30); tx = -60; ty = y + rand(-130, 130); }
+      ang = Math.atan2(ty - y, tx - x) + rand(-0.16, 0.16);
+      var dp = Math.hypot(x - player.x, y - player.y);
+      var need = (type === 3) ? 240 : 175;
+      // avoid stacking on top of an existing obstacle near the entry point
+      var clear = true, i;
+      for (i = 0; i < obstacles.length; i++) {
+        if (Math.hypot(x - obstacles[i].x, y - obstacles[i].y) < 80) { clear = false; break; }
+      }
+      if (dp >= need && clear) ok = true;
+    }
+    if (!ok) { spawnTimer = Math.min(spawnTimer, 0.35); return; }
+
+    var sp = 100, size = 20, hitR = 16;
+    if (type === 0) { sp = rand(92, 132); size = rand(19, 23); size *= sizeFactor; hitR = size * 0.8; }
+    else if (type === 1) { sp = rand(162, 206); size = rand(17, 20); size *= sizeFactor; hitR = size * 0.82; }
+    else if (type === 2) { sp = rand(118, 148); size = 20 * sizeFactor; hitR = 16 * sizeFactor; }
+    else if (type === 3) { sp = rand(126, 152); size = Math.min(260, 165 + wave * 8); hitR = 8; }
+    else { sp = rand(112, 140); size = 22 * sizeFactor; hitR = 17.5 * sizeFactor; }
+    sp *= speedFactor;
+
+    var vx = Math.cos(ang) * sp, vy = Math.sin(ang) * sp;
+    var ob = {
+      type: type, x: x, y: y, vx: vx, vy: vy,
+      baseVx: vx, baseVy: vy, baseX: x, baseY: y,
+      speed: sp, size: size, hitR: hitR,
+      rot: rng() * Math.PI * 2,
+      vr: (rng() < 0.5 ? -1 : 1) * (type === 1 ? rand(2.2, 3.2) : rand(0.7, 1.6)),
+      age: 0, phase: rng() * Math.PI * 2,
+      perpX: -Math.sin(ang), perpY: Math.cos(ang),
+      axisA: ang + Math.PI / 2,
+      len: (type === 3 ? size : 0), halfW: 9
+    };
+    obstacles.push(ob);
+  }
+
+  function spawnInterval() {
+    var base = Math.max(0.26, 1.35 * Math.pow(0.76, wave - 1));
+    return base * rand(0.72, 1.22);
+  }
+
+  function spawnEnergy() {
+    var x = 0, y = 0, ok = false, i, attempt;
+    for (attempt = 0; attempt < 8 && !ok; attempt++) {
+      x = rand(48, W - 48); y = rand(70, H - 48);
+      ok = true;
+      if (Math.hypot(x - player.x, y - player.y) < 85) ok = false;
+      for (i = 0; i < obstacles.length && ok; i++) {
+        if (Math.hypot(x - obstacles[i].x, y - obstacles[i].y) < 75) ok = false;
+      }
+      for (i = 0; i < energies.length && ok; i++) {
+        if (Math.hypot(x - energies[i].x, y - energies[i].y) < 120) ok = false;
+      }
+    }
+    if (!ok) return;
+    energies.push({ id: nextEnergyId++, x: x, y: y, age: 0, life: 5.5, phase: rng() * Math.PI * 2 });
+  }
+
+  /* ================= Particles / floaters ================= */
+  function burst(x, y, colors, n, spd, life, rMin, rMax, grav) {
+    for (var i = 0; i < n; i++) {
+      var a = fxRng() * Math.PI * 2;
+      var s = spd * (0.3 + fxRng() * 0.7);
+      particles.push({
+        x: x, y: y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 20,
+        age: 0, life: life * (0.6 + fxRng() * 0.7),
+        r: rMin + fxRng() * (rMax - rMin),
+        color: colors[Math.floor(fxRng() * colors.length)],
+        grav: grav || 0
+      });
+    }
+  }
+  function updateParticles(dt) {
+    var i;
+    for (i = particles.length - 1; i >= 0; i--) {
+      var p = particles[i];
+      p.age += dt;
+      if (p.age >= p.life) { particles.splice(i, 1); continue; }
+      p.vy += p.grav * dt;
+      p.vx *= Math.exp(-1.6 * dt); p.vy *= Math.exp(-1.2 * dt);
+      p.x += p.vx * dt; p.y += p.vy * dt;
+    }
+    for (i = floaters.length - 1; i >= 0; i--) {
+      var f = floaters[i];
+      f.age += dt;
+      if (f.age >= f.life) { floaters.splice(i, 1); continue; }
+      f.y -= 34 * dt;
+    }
+  }
+
+  /* ================= AI player =================
+     Receding-horizon rollout: try candidate constant inputs, simulate the
+     player's own physics ~0.7 s ahead against linearly predicted obstacle
+     motion, and score trajectories by (a) clearance from obstacles,
+     (b) wall/corner pressure, (c) collecting energy, (d) smoothness.
+     Only current on-screen state is read. Output is then blended toward
+     the winner so motion stays calm (less blending when danger is near). */
+  function aiInput() {
+    var candidates = [];
+    var i, a;
+    for (i = 0; i < 16; i++) { a = (i / 16) * Math.PI * 2; candidates.push({ x: Math.cos(a), y: Math.sin(a) }); }
+    candidates.push({ x: 0, y: 0 });
+    var prevMag = Math.hypot(prevAiInput.x, prevAiInput.y);
+    if (prevMag > 0.15) {
+      var pa = Math.atan2(prevAiInput.y, prevAiInput.x);
+      var offs = [-0.4, -0.2, 0.2, 0.4];
+      for (i = 0; i < offs.length; i++) candidates.push({ x: Math.cos(pa + offs[i]), y: Math.sin(pa + offs[i]) });
+    }
+    for (i = 0; i < energies.length; i++) {
+      var edx = energies[i].x - player.x, edy = energies[i].y - player.y;
+      var ed = Math.hypot(edx, edy);
+      if (ed > 1) candidates.push({ x: edx / ed, y: edy / ed });
+    }
+    var cdx = W / 2 - player.x, cdy = H / 2 - player.y, cd = Math.hypot(cdx, cdy);
+    if (cd > 1) candidates.push({ x: cdx / cd * 0.8, y: cdy / cd * 0.8 });
+    if (obstacles.length > 0) {
+      var ni = 0, nd = 1e12;
+      for (i = 0; i < obstacles.length; i++) {
+        var ddx = obstacles[i].x - player.x, ddy = obstacles[i].y - player.y;
+        var dd = ddx * ddx + ddy * ddy;
+        if (dd < nd) { nd = dd; ni = i; }
+      }
+      nd = Math.sqrt(nd);
+      if (nd > 1) candidates.push({ x: -(obstacles[ni].x - player.x) / nd, y: -(obstacles[ni].y - player.y) / nd });
+    }
+
+    var nearestNow = 1e9;
+    for (i = 0; i < obstacles.length; i++) {
+      var ndd = Math.hypot(obstacles[i].x - player.x, obstacles[i].y - player.y) - obstacles[i].hitR - PLAYER_HIT;
+      if (ndd < nearestNow) nearestNow = ndd;
+    }
+
+    var energyScale = wave <= 2 ? 1.0 : (wave <= 4 ? 0.85 : 0.65);
+    if (nearestNow < 90) energyScale *= 0.35;
+    if (nearestNow < 45) energyScale *= 0.4;
+
+    var STEPS = 14, SD = 0.05;
+    var dampK = Math.exp(-DAMP * SD);
+    var best = null, bestScore = Infinity, bestCand = { x: 0, y: 0 }, bestMinClear = 999;
+
+    for (var ci = 0; ci < candidates.length; ci++) {
+      var ux = candidates[ci].x, uy = candidates[ci].y;
+      var px = player.x, py = player.y, pvx = player.vx, pvy = player.vy;
+      var minClear = 1e9, minWall = 1e9, danger = 0, caught = false, closestE = 1e9;
+      for (var s = 0; s < STEPS; s++) {
+        pvx += ux * ACC * SD; pvy += uy * ACC * SD;
+        pvx *= dampK; pvy *= dampK;
+        var spd = Math.hypot(pvx, pvy);
+        if (spd > MAXSPEED) { pvx = pvx / spd * MAXSPEED; pvy = pvy / spd * MAXSPEED; }
+        px += pvx * SD; py += pvy * SD;
+        if (px < PLAYER_R) px = PLAYER_R; else if (px > W - PLAYER_R) px = W - PLAYER_R;
+        if (py < PLAYER_R) py = PLAYER_R; else if (py > H - PLAYER_R) py = H - PLAYER_R;
+        var wt = 1.15 - 0.5 * (s / STEPS);
+        var tS = (s + 1) * SD;
+        for (var oi = 0; oi < obstacles.length; oi++) {
+          var ob = obstacles[oi];
+          var oxp = ob.x + ob.vx * tS, oyp = ob.y + ob.vy * tS;
+          var ddx2 = px - oxp, ddy2 = py - oyp;
+          if (ddx2 * ddx2 + ddy2 * ddy2 > 340 * 340) continue;
+          var clear;
+          if (ob.type === 3) {
+            var ax = Math.cos(ob.axisA) * ob.len / 2, ay = Math.sin(ob.axisA) * ob.len / 2;
+            clear = distPointSeg(px, py, oxp - ax, oyp - ay, oxp + ax, oyp + ay) - ob.halfW * 0.8 - PLAYER_HIT - 5;
+          } else {
+            var margin = (ob.type === 2) ? 13 : ((ob.type === 4) ? 14 : 4);
+            clear = Math.hypot(ddx2, ddy2) - ob.hitR - PLAYER_HIT - margin;
+          }
+          if (clear < minClear) minClear = clear;
+          if (clear < 0) danger += 600 * wt;
+          else if (clear < 100) {
+            var u = (100 - clear) / 100;
+            danger += Math.pow(u, 2.5) * 2.4 * wt;
+          }
+        }
+        var wallD = Math.min(px, W - px, py, H - py);
+        if (wallD < minWall) minWall = wallD;
+        if (wallD < 55) danger += Math.pow((55 - wallD) / 55, 2) * 1.6 * wt;
+        for (var ei = 0; ei < energies.length; ei++) {
+          var de = Math.hypot(px - energies[ei].x, py - energies[ei].y);
+          if (de < closestE) closestE = de;
+          if (de < PLAYER_HIT + ENERGY_HIT) caught = true;
+        }
+      }
+      var score = danger;
+      if (minClear < 45) score += (45 - minClear) * 1.3;
+      var endCenter = Math.hypot(px - W / 2, py - H / 2);
+      score += endCenter * 0.028;
+      if (minWall < 26) score += (26 - minWall) * 0.8;
+      if (energies.length > 0) {
+        if (caught) score -= 40 * energyScale;
+        else score += closestE * 0.055 * energyScale;
+      }
+      if (prevMag > 0.12) {
+        var ca = Math.hypot(ux, uy);
+        if (ca > 0.05) {
+          var ad = Math.abs(angleDiff(Math.atan2(uy, ux), Math.atan2(prevAiInput.y, prevAiInput.x)));
+          score += ad * 6.5;
+        } else {
+          score += 2.5;
+        }
+      }
+      if (score < bestScore) { bestScore = score; bestCand = candidates[ci]; bestMinClear = minClear; best = score; }
+    }
+
+    var alpha = bestMinClear < 40 ? 0.9 : (bestMinClear < 85 ? 0.55 : 0.36);
+    var nx = prevAiInput.x + (bestCand.x - prevAiInput.x) * alpha;
+    var ny = prevAiInput.y + (bestCand.y - prevAiInput.y) * alpha;
+    var nm = Math.hypot(nx, ny);
+    if (nm > 1) { nx /= nm; ny /= nm; }
+    prevAiInput.x = nx; prevAiInput.y = ny;
+    return { x: nx, y: ny };
+  }
+
+  /* ================= Simulation step ================= */
+  function movePlayer(input, dt) {
+    var m = Math.hypot(input.x, input.y);
+    var ux = input.x, uy = input.y;
+    if (m > 1) { ux /= m; uy /= m; }
+    player.vx += ux * ACC * dt;
+    player.vy += uy * ACC * dt;
+    var k = Math.exp(-DAMP * dt);
+    player.vx *= k; player.vy *= k;
+    var spd = Math.hypot(player.vx, player.vy);
+    if (spd > MAXSPEED) { player.vx = player.vx / spd * MAXSPEED; player.vy = player.vy / spd * MAXSPEED; }
+    player.x += player.vx * dt;
+    player.y += player.vy * dt;
+    if (player.x < PLAYER_R) { player.x = PLAYER_R; if (player.vx < 0) player.vx = 0; }
+    else if (player.x > W - PLAYER_R) { player.x = W - PLAYER_R; if (player.vx > 0) player.vx = 0; }
+    if (player.y < PLAYER_R) { player.y = PLAYER_R; if (player.vy < 0) player.vy = 0; }
+    else if (player.y > H - PLAYER_R) { player.y = H - PLAYER_R; if (player.vy > 0) player.vy = 0; }
+    if (spd > 24) player.faceA = Math.atan2(player.vy, player.vx);
+    if (player.collectPulse > 0) player.collectPulse = Math.max(0, player.collectPulse - dt * 2.4);
+  }
+
+  function updateObstacle(ob, dt) {
+    ob.age += dt;
+    if (ob.type === 2) {
+      ob.baseX += ob.baseVx * dt; ob.baseY += ob.baseVy * dt;
+      ob.phase += dt * 2.4;
+      var s = Math.sin(ob.phase), c = Math.cos(ob.phase);
+      ob.x = ob.baseX + ob.perpX * s * 52;
+      ob.y = ob.baseY + ob.perpY * s * 52;
+      ob.vx = ob.baseVx + ob.perpX * c * 52 * 2.4;
+      ob.vy = ob.baseVy + ob.perpY * c * 52 * 2.4;
+      ob.rot = Math.atan2(ob.baseVy, ob.baseVx);
+    } else if (ob.type === 4) {
+      if (ob.age > 0.5 && ob.x > -20 && ob.x < W + 20 && ob.y > -20 && ob.y < H + 20) {
+        var cur = Math.atan2(ob.vy, ob.vx);
+        var des = Math.atan2(player.y - ob.y, player.x - ob.x);
+        var turn = clamp(angleDiff(des, cur), -1.35 * dt, 1.35 * dt);
+        var na = cur + turn;
+        var spd2 = Math.hypot(ob.vx, ob.vy);
+        ob.vx = Math.cos(na) * spd2; ob.vy = Math.sin(na) * spd2;
+      }
+      ob.x += ob.vx * dt; ob.y += ob.vy * dt;
+      ob.rot += ob.vr * dt;
+    } else if (ob.type === 1) {
+      var dash = ob.age < 0.45 ? 0.3 : 1.12;
+      ob.vx = ob.baseVx * dash; ob.vy = ob.baseVy * dash;
+      ob.x += ob.vx * dt; ob.y += ob.vy * dt;
+      ob.rot += ob.vr * dt;
+    } else {
+      ob.x += ob.vx * dt; ob.y += ob.vy * dt;
+      ob.rot += ob.vr * dt;
+    }
+  }
+
+  function collidesWithPlayer(ob) {
+    if (ob.type === 3) {
+      var ax = Math.cos(ob.axisA) * ob.len / 2, ay = Math.sin(ob.axisA) * ob.len / 2;
+      return distPointSeg(player.x, player.y, ob.x - ax, ob.y - ay, ob.x + ax, ob.y + ay) <= ob.halfW * 0.8 + PLAYER_HIT;
+    }
+    var dx = player.x - ob.x, dy = player.y - ob.y;
+    var rr = ob.hitR + PLAYER_HIT;
+    return dx * dx + dy * dy <= rr * rr;
+  }
+
+  function die() {
+    status = "over";
+    overT = 0;
+    finalTime = t; finalEnergy = energyCount; finalWave = wave; finalScore = scoreNow();
+    burst(player.x, player.y, [DARK, "#454861", "#6a6e8a", "#ffb15e"], 22, 240, 0.9, 2.5, 6, 260);
+    burst(player.x, player.y, ["#ffffff"], 6, 130, 0.5, 2, 4, 0);
+  }
+
+  function step(dt) {
+    if (status === "title") {
+      titleT += dt;
+      updateParticles(dt);
+      if (titleT >= 1.5) {
+        status = "playing";
+        t = 0; wave = 1; bannerT = 1.6; bannerWave = 1;
+        spawnTimer = 1.1; energyTimer = 0.25;
+        spawnEnergy();
+      }
+      return;
+    }
+    if (status === "over") {
+      overT += dt;
+      var worldDt = overT < 0.6 ? dt * 0.22 : dt * 0.07;
+      var i;
+      for (i = 0; i < obstacles.length; i++) updateObstacle(obstacles[i], worldDt);
+      updateParticles(dt * (overT < 0.6 ? 0.55 : 1));
+      if (bannerT > 0) bannerT -= dt;
+      return;
+    }
+    // playing
+    t += dt;
+    var nw = Math.floor(t / 10) + 1;
+    if (nw > wave) { wave = nw; bannerT = 1.6; bannerWave = wave; }
+    if (bannerT > 0) bannerT -= dt;
+
+    var input = human ? humanInput() : aiInput();
+    movePlayer(input, dt);
+
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      spawnObstacle();
+      if (wave >= 4 && rng() < 0.42) spawnObstacle();
+      if (wave >= 6 && rng() < 0.25) spawnObstacle();
+      spawnTimer = spawnInterval();
+    }
+
+    var i;
+    for (i = obstacles.length - 1; i >= 0; i--) {
+      updateObstacle(obstacles[i], dt);
+      var oo = obstacles[i];
+      if (oo.x < -170 || oo.x > W + 170 || oo.y < -170 || oo.y > H + 170) obstacles.splice(i, 1);
+    }
+
+    // energy upkeep: 1 at a time early, 2 from wave 3
+    var target = wave >= 3 ? 2 : 1;
+    if (energies.length < target) {
+      energyTimer -= dt;
+      if (energyTimer <= 0) { spawnEnergy(); energyTimer = 0.6; }
+    } else {
+      energyTimer = 0.6;
+    }
+    for (i = energies.length - 1; i >= 0; i--) {
+      energies[i].age += dt;
+      if (energies[i].age >= energies[i].life) energies.splice(i, 1);
+    }
+
+    updateParticles(dt);
+
+    // collisions: obstacle first
+    for (i = 0; i < obstacles.length; i++) {
+      if (collidesWithPlayer(obstacles[i])) { die(); return; }
+    }
+    for (i = energies.length - 1; i >= 0; i--) {
+      var e = energies[i];
+      var edx = player.x - e.x, edy = player.y - e.y;
+      var rr = PLAYER_HIT + ENERGY_HIT;
+      if (edx * edx + edy * edy <= rr * rr) {
+        energies.splice(i, 1);
+        energyCount++;
+        player.collectPulse = 1;
+        burst(e.x, e.y, ["#ffd93b", "#7fe3b1", "#fff3b0"], 14, 170, 0.55, 2, 4.5, 120);
+        floaters.push({ x: e.x, y: e.y - 16, age: 0, life: 0.9, text: "+100" });
+        energyTimer = Math.min(energyTimer, 0.35);
+      }
+    }
+  }
+
+  /* ================= Drawing ================= */
+  function rr(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y); ctx.arcTo(x + w, y, x + w, y + r, r);
+    ctx.lineTo(x + w, y + h - r); ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
+    ctx.lineTo(x + r, y + h); ctx.arcTo(x, y + h, x, y + h - r, r);
+    ctx.lineTo(x, y + r); ctx.arcTo(x, y, x + r, y, r);
+    ctx.closePath();
+  }
+  function polyPath(n, rad, rot) {
+    ctx.beginPath();
+    for (var i = 0; i < n; i++) {
+      var a = rot + (i / n) * Math.PI * 2 - Math.PI / 2;
+      var px = Math.cos(a) * rad, py = Math.sin(a) * rad;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  }
+  function starPath(r1, r2, rot) {
+    ctx.beginPath();
+    for (var i = 0; i < 10; i++) {
+      var a = rot + (i / 10) * Math.PI * 2 - Math.PI / 2;
+      var rad = (i % 2 === 0) ? r1 : r2;
+      var px = Math.cos(a) * rad, py = Math.sin(a) * rad;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  }
+  function easeOutCubic(v) { return 1 - Math.pow(1 - v, 3); }
+  function easeOutBack(v) { var c = 1.70158; var u = v - 1; return 1 + (c + 1) * u * u * u + c * u * u; }
+
+  function drawBackground() {
+    ctx.fillStyle = "rgba(255,255,255,0.55)";
+    for (var gx = 36; gx < W; gx += 36) {
+      for (var gy = 36; gy < H; gy += 36) {
+        ctx.beginPath(); ctx.arc(gx, gy, 1.8, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+    ctx.fillStyle = "rgba(255,211,165,0.30)";
+    ctx.beginPath(); ctx.arc(-40, 90, 120, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(W + 50, H - 70, 130, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "rgba(168,230,207,0.24)";
+    ctx.beginPath(); ctx.arc(W + 30, 160, 90, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(-30, H - 190, 80, 0, Math.PI * 2); ctx.fill();
+  }
+
+  function drawPlayerShape(x, y, faceA, vx, vy, pulse) {
+    var spd = Math.hypot(vx, vy);
+    var sn = Math.min(1, spd / MAPSPEED_REF);
+    var stretch = 1 + 0.15 * sn + 0.10 * pulse;
+    var squash = 1 - 0.11 * sn - 0.05 * pulse;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.shadowColor = "rgba(46,48,66,0.28)";
+    ctx.shadowBlur = 10; ctx.shadowOffsetY = 4;
+    ctx.rotate(faceA);
+    ctx.scale(stretch, squash);
+    ctx.fillStyle = DARK;
+    ctx.beginPath(); ctx.arc(0, 0, PLAYER_R, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    ctx.beginPath(); ctx.arc(-4.5, -5.5, 3.2, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+  var MAPSPEED_REF = 335;
+
+  function drawObstacle(ob) {
+    ctx.save();
+    ctx.translate(ob.x, ob.y);
+    ctx.shadowColor = "rgba(120,70,40,0.20)";
+    ctx.shadowBlur = 8; ctx.shadowOffsetY = 3;
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "rgba(90,45,30,0.28)";
+    ctx.fillStyle = COLORS[ob.type];
+    if (ob.type === 0) {
+      polyPath(3, ob.size, ob.rot); ctx.fill(); ctx.stroke();
+      breakMark(0, 0, ob.size * 0.42);
+    } else if (ob.type === 1) {
+      ctx.rotate(ob.rot);
+      var s = ob.size * 0.78;
+      rr(-s, -s, s * 2, s * 2, 5); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = "rgba(255,255,255,0.45)";
+      ctx.beginPath(); ctx.arc(0, 0, 4, 0, Math.PI * 2); ctx.fill();
+    } else if (ob.type === 2) {
+      ctx.rotate(ob.rot);
+      ctx.beginPath();
+      ctx.moveTo(ob.size * 1.25, 0);
+      ctx.lineTo(0, -ob.size * 0.85);
+      ctx.lineTo(-ob.size * 1.25, 0);
+      ctx.lineTo(0, ob.size * 0.85);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = "rgba(255,255,255,0.5)";
+      ctx.beginPath(); ctx.arc(0, 0, 3.6, 0, Math.PI * 2); ctx.fill();
+    } else if (ob.type === 3) {
+      ctx.rotate(ob.axisA);
+      rr(-ob.len / 2, -ob.halfW - 1, ob.len, (ob.halfW + 1) * 2, 10); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = "rgba(255,255,255,0.55)";
+      var n = 5;
+      for (var i = 0; i < n; i++) {
+        var lx = -ob.len / 2 + (i + 0.5) * (ob.len / n);
+        ctx.beginPath(); ctx.arc(lx, 0, 3.4, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.fillStyle = "rgba(90,45,30,0.35)";
+      ctx.beginPath(); ctx.arc(-ob.len / 2, 0, 4.5, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(ob.len / 2, 0, 4.5, 0, Math.PI * 2); ctx.fill();
+    } else {
+      polyPath(5, ob.size, ob.rot); ctx.fill(); ctx.stroke();
+      ctx.rotate(ob.rot);
+      ctx.fillStyle = "rgba(255,255,255,0.5)";
+      polyPath(5, ob.size * 0.45, 0); ctx.fill();
+    }
+    ctx.restore();
+  }
+  function breakMark(x, y, r) {
+    ctx.fillStyle = "rgba(255,255,255,0.45)";
+    ctx.beginPath(); ctx.arc(x, y, r * 0.5, 0, Math.PI * 2); ctx.fill();
+  }
+
+  function drawEnergy(e) {
+    var remain = e.life - e.age;
+    var alpha = 1;
+    if (remain < 1) alpha = 0.35 + 0.65 * Math.abs(Math.sin(e.age * 10));
+    var bounce = Math.sin(e.age * 3.2 + e.phase) * 3;
+    var pulse = 1 + Math.sin(e.age * 5 + e.phase) * 0.09;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(e.x, e.y + bounce);
+    ctx.shadowColor = "rgba(46,48,66,0.22)";
+    ctx.shadowBlur = 7; ctx.shadowOffsetY = 3;
+    ctx.scale(pulse, pulse);
+    ctx.rotate(Math.sin(e.age * 1.6 + e.phase) * 0.35);
+    starPath(15, 7.5, 0);
+    ctx.fillStyle = "#ffd93b";
+    ctx.lineWidth = 2.2;
+    ctx.strokeStyle = DARK;
+    ctx.fill(); ctx.stroke();
+    ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
+    ctx.fillStyle = DARK;
+    ctx.beginPath(); ctx.arc(0, 0, 3, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    // lifetime ring
+    if (remain < 2.2) {
+      ctx.save();
+      ctx.globalAlpha = alpha * 0.8;
+      ctx.strokeStyle = "#2e3042";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(e.x, e.y + bounce, 20, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (remain / e.life));
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  function drawParticles() {
+    for (var i = 0; i < particles.length; i++) {
+      var p = particles[i];
+      var f = 1 - p.age / p.life;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, f);
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r * (0.4 + 0.6 * f), 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+  }
+  function drawFloaters() {
+    ctx.save();
+    ctx.font = "700 16px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    for (var i = 0; i < floaters.length; i++) {
+      var f = floaters[i];
+      var a = 1 - f.age / f.life;
+      ctx.globalAlpha = a;
+      ctx.fillStyle = DARK;
+      ctx.fillText(f.text, f.x, f.y);
+    }
+    ctx.restore();
+  }
+
+  function drawHUD() {
+    if (status === "title") return;
+    var font = "600 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif";
+    ctx.save();
+    ctx.font = font;
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    var items = [
+      { label: "TIME", value: t.toFixed(1) + "s" },
+      { label: "ENERGY", value: String(energyCount) },
+      { label: "WAVE", value: String(wave) }
+    ];
+    var pillH = 26, gap = 8, totalW = 3 * 104 + 2 * gap;
+    var x0 = (W - totalW) / 2, y0 = 12;
+    for (var i = 0; i < items.length; i++) {
+      var px = x0 + i * (104 + gap);
+      ctx.fillStyle = "rgba(255,255,255,0.68)";
+      rr(px, y0, 104, pillH, 13); ctx.fill();
+      ctx.fillStyle = "rgba(46,48,66,0.55)";
+      ctx.font = "600 9px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif";
+      ctx.textAlign = "left";
+      ctx.fillText(items[i].label, px + 12, y0 + pillH / 2 + 0.5);
+      ctx.fillStyle = DARK;
+      ctx.font = "700 14px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif";
+      ctx.textAlign = "right";
+      ctx.fillText(items[i].value, px + 104 - 12, y0 + pillH / 2 + 0.5);
+    }
+    ctx.restore();
+  }
+
+  function drawWaveBanner() {
+    if (bannerT <= 0 || status !== "playing") return;
+    var elapsed = 1.6 - bannerT;
+    var aIn = clamp(elapsed / 0.25, 0, 1);
+    var aOut = clamp(bannerT / 0.45, 0, 1);
+    var alpha = Math.min(aIn, aOut);
+    var pop = easeOutBack(clamp(elapsed / 0.35, 0, 1));
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(W / 2, 150);
+    ctx.scale(0.7 + 0.3 * pop, 0.7 + 0.3 * pop);
+    ctx.font = "800 34px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillStyle = "rgba(46,48,66,0.82)";
+    ctx.fillText("WAVE " + bannerWave, 0, 0);
+    ctx.fillStyle = "rgba(224,112,74,0.9)";
+    ctx.fillRect(-52, 24, 104, 4);
+    ctx.restore();
+  }
+
+  function drawTitle() {
+    var p = easeOutCubic(clamp(titleT / 0.7, 0, 1));
+    var slide = (1 - p) * 24;
+    ctx.save();
+    ctx.fillStyle = "rgba(255,247,234,0.88)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+
+    // decorative trio of shapes
+    ctx.save();
+    ctx.translate(W / 2, 258 + slide * 0.4);
+    ctx.shadowColor = "rgba(46,48,66,0.20)"; ctx.shadowBlur = 10; ctx.shadowOffsetY = 4;
+    ctx.fillStyle = COLORS[0];
+    ctx.save(); ctx.translate(-62, 18); ctx.rotate(0.3); polyPath(3, 24, 0); ctx.fill(); ctx.restore();
+    ctx.fillStyle = COLORS[1];
+    ctx.save(); ctx.translate(62, 18); ctx.rotate(-0.2); rr(-19, -19, 38, 38, 7); ctx.fill(); ctx.restore();
+    ctx.fillStyle = DARK;
+    ctx.beginPath(); ctx.arc(0, -8, 21, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    ctx.beginPath(); ctx.arc(-6, -14, 4.5, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(0, slide);
+    ctx.font = "800 40px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif";
+    ctx.fillStyle = DARK;
+    ctx.fillText("CREAM ORBIT", W / 2, 356);
+    ctx.font = "600 15px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif";
+    ctx.fillStyle = "rgba(46,48,66,0.62)";
+    ctx.fillText("geometric dodge", W / 2, 392);
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(0, slide * 0.6);
+    ctx.font = "700 11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif";
+    var tw = 168;
+    ctx.fillStyle = "rgba(46,48,66,0.88)";
+    rr(W / 2 - tw / 2, 428, tw, 30, 15); ctx.fill();
+    ctx.fillStyle = "#fff7ea";
+    ctx.fillText("A I H U B M I X", W / 2, 444);
+    ctx.font = "600 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif";
+    ctx.fillStyle = "rgba(46,48,66,0.5)";
+    ctx.fillText(human ? "arrow keys, WASD or drag" : "AI demo playing", W / 2, 486);
+    ctx.restore();
+    ctx.restore();
+  }
+
+  function drawResult() {
+    var prog = clamp((overT - 0.5) / 0.45, 0, 1);
+    if (prog <= 0) return;
+    var e = easeOutBack(prog);
+    ctx.save();
+    ctx.globalAlpha = clamp(prog * 1.4, 0, 1) * 0.35;
+    ctx.fillStyle = DARK;
+    ctx.fillRect(0, 0, W, H);
+    ctx.globalAlpha = 1;
+    var pw = 300, ph = 330;
+    var cx = W / 2, cy = H / 2 + 4;
+    ctx.translate(cx, cy);
+    ctx.scale(0.8 + 0.2 * e, 0.8 + 0.2 * e);
+    ctx.shadowColor = "rgba(46,48,66,0.25)"; ctx.shadowBlur = 22; ctx.shadowOffsetY = 8;
+    ctx.fillStyle = "#fffdf6";
+    rr(-pw / 2, -ph / 2, pw, ph, 22); ctx.fill();
+    ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillStyle = "#e0704a";
+    ctx.font = "800 27px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif";
+    ctx.fillText("GAME OVER", 0, -108);
+    ctx.fillStyle = "rgba(46,48,66,0.16)";
+    ctx.fillRect(-100, -82, 200, 2);
+
+    var rows = [
+      ["TIME", finalTime.toFixed(1) + "s"],
+      ["ENERGY", String(finalEnergy)],
+      ["WAVE", String(finalWave)]
+    ];
+    for (var i = 0; i < rows.length; i++) {
+      var ry = -48 + i * 40;
+      ctx.font = "600 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif";
+      ctx.fillStyle = "rgba(46,48,66,0.55)";
+      ctx.textAlign = "left";
+      ctx.fillText(rows[i][0], -105, ry);
+      ctx.font = "700 19px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif";
+      ctx.fillStyle = DARK;
+      ctx.textAlign = "right";
+      ctx.fillText(rows[i][1], 105, ry);
+      ctx.textAlign = "center";
+    }
+    ctx.fillStyle = "rgba(46,48,66,0.16)";
+    ctx.fillRect(-100, 78, 200, 2);
+    ctx.font = "600 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif";
+    ctx.fillStyle = "rgba(46,48,66,0.55)";
+    ctx.fillText("SCORE", 0, 100);
+    ctx.font = "800 40px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif";
+    ctx.fillStyle = DARK;
+    ctx.fillText(String(finalScore), 0, 134);
+    ctx.restore();
+  }
+
+  function render() {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#f0e6d3";
+    ctx.fillRect(0, 0, vw, vh);
+
+    var shX = 0, shY = 0;
+    if (status === "over" && overT < 0.6) {
+      var amp = (0.6 - overT) / 0.6 * 9;
+      shX = Math.sin(overT * 95) * amp;
+      shY = Math.cos(overT * 83) * amp * 0.7;
+    }
+    ctx.translate(ox + shX * scale, oy + shY * scale);
+    ctx.scale(scale, scale);
+
+    ctx.save();
+    ctx.shadowColor = "rgba(120,90,50,0.18)";
+    ctx.shadowBlur = 24; ctx.shadowOffsetY = 6;
+    ctx.fillStyle = "#fff7ea";
+    rr(0, 0, W, H, 16); ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    rr(0, 0, W, H, 16); ctx.clip();
+    drawBackground();
+
+    for (var i = 0; i < obstacles.length; i++) drawObstacle(obstacles[i]);
+    for (i = 0; i < energies.length; i++) drawEnergy(energies[i]);
+
+    if (status === "playing") {
+      drawPlayerShape(player.x, player.y, player.faceA, player.vx, player.vy, player.collectPulse);
+    }
+
+    drawParticles();
+    drawFloaters();
+    ctx.restore();
+
+    // thin inner border
+    ctx.save();
+    ctx.strokeStyle = "rgba(46,48,66,0.14)";
+    ctx.lineWidth = 1.5;
+    rr(0.75, 0.75, W - 1.5, H - 1.5, 16); ctx.stroke();
+    ctx.restore();
+
+    drawHUD();
+    drawWaveBanner();
+    if (status === "title") drawTitle();
+    if (status === "over") drawResult();
+  }
+
+  /* ================= Fixed-timestep loop ================= */
+  var lastTs = null, acc = 0;
+  function frame(ts) {
+    window.requestAnimationFrame(frame);
+    if (lastTs === null) lastTs = ts;
+    var elapsed = (ts - lastTs) / 1000;
+    lastTs = ts;
+    if (elapsed > 0.25) elapsed = 0.25;
+    if (elapsed < 0) elapsed = 0;
+    acc += elapsed;
+    var guard = 0;
+    while (acc >= DT && guard < 32) { step(DT); acc -= DT; guard++; }
+    if (guard >= 32) acc = 0;
+    render();
+    updateHook();
+  }
+  window.requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
